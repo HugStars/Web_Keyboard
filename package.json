@@ -1,24 +1,23 @@
 {
     "name": "web_keyboard",
     "private": true,
-    "version": "0.0.3",
+    "version": "1.0.0",
     "type": "module",
     "license": "MIT",
     "author": "HugStars",
     "scripts": {
-        "dev": "vite",
-        "build": "vite build",
-        "preview": "vite preview",
-        "tauri": "tauri"
+        "dev": "pnpm web:build && cargo run --manifest-path src-tauri/Cargo.toml",
+        "build": "pnpm web:build && cargo build --release --manifest-path src-tauri/Cargo.toml && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compress-upx.ps1",
+        "test": "pnpm web:build && cargo test --manifest-path src-tauri/Cargo.toml",
+        "web:build": "vite build",
+        "web:dev": "vite"
     },
     "dependencies": {
-        "@tauri-apps/api": "^1.5.2",
-        "qrcode": "^1.5.4",
-        "vue": "^3.3.4"
+        "vue": "^3.5.28",
+        "vue-router": "^4.5.1"
     },
     "devDependencies": {
-        "@tauri-apps/cli": "^1.5.8",
-        "@vitejs/plugin-vue": "^4.2.3",
-        "vite": "^5.0.0"
+        "@vitejs/plugin-vue": "^6.0.4",
+        "vite": "^7.3.1"
     }
 }

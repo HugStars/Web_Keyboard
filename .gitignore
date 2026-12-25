@@ -13,6 +13,9 @@ dist-ssr
 target
 *.local
 
+# 前端构建产物（由 pnpm web:build 生成并编译时嵌入 Rust）
+src-tauri/src/command_ws/web-dist/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
@@ -23,3 +26,4 @@ target
 *.njsproj
 *.sln
 *.sw?
+.vscode/private-folder-alias.json
