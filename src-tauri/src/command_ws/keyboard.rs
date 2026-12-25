@@ -1,4 +1,5 @@
-pub static KEYBOARD_HTML: &str = include_str!("./keyboard.html");
-pub static KEYBOARD_CSS: &str = include_str!("./keyboard.css");
-pub static KEYBOARD_JS: &str = include_str!("./keyboard.js");
-pub static SCREEN_STREAM_HTML: &str = include_str!("./screen_stream.html");
+//! 前端 Vite 构建产物（Vue 3 + WashUI），编译时内嵌到二进制中。
+
+pub static INDEX_HTML: &str = include_str!("./web-dist/index.html");
+pub static APP_JS: &str = include_str!("./web-dist/assets/app.js");
+pub static APP_CSS: &str = include_str!("./web-dist/assets/app.css");
