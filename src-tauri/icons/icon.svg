@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    <defs>
+        <linearGradient id="app-bg" x1="0" y1="0" x2="1024" y2="1024" gradientUnits="userSpaceOnUse">
+            <stop offset="0" stop-color="#2e2e2e" />
+            <stop offset="1" stop-color="#141414" />
+        </linearGradient>
+    </defs>
+    <rect width="1024" height="1024" rx="232" fill="url(#app-bg)" />
+    <rect x="7" y="7" width="1010" height="1010" rx="225" stroke="#ffffff" stroke-opacity="0.07" stroke-width="8" />
+
+    <!-- 正方形键帽网格：4 列 × 3 行，键帽 140，间距 24；长键 = 2 × 140 + 24 = 304 -->
+    <g fill="#000000" opacity="0.34" transform="translate(0 10)">
+        <rect x="196" y="278" width="140" height="140" rx="30" />
+        <rect x="360" y="278" width="140" height="140" rx="30" />
+        <rect x="524" y="278" width="304" height="140" rx="30" />
+        <rect x="196" y="442" width="140" height="140" rx="30" />
+        <rect x="360" y="442" width="140" height="140" rx="30" />
+        <rect x="524" y="442" width="140" height="140" rx="30" />
+        <rect x="688" y="442" width="140" height="140" rx="30" />
+        <rect x="196" y="606" width="140" height="140" rx="30" />
+        <rect x="360" y="606" width="304" height="140" rx="30" />
+        <rect x="688" y="606" width="140" height="140" rx="30" />
+    </g>
+    <g fill="#f7f9fb">
+        <rect x="196" y="278" width="140" height="140" rx="30" />
+        <rect x="360" y="278" width="140" height="140" rx="30" />
+        <rect x="196" y="442" width="140" height="140" rx="30" />
+        <rect x="360" y="442" width="140" height="140" rx="30" />
+        <rect x="524" y="442" width="140" height="140" rx="30" />
+        <rect x="688" y="442" width="140" height="140" rx="30" />
+        <rect x="196" y="606" width="140" height="140" rx="30" />
+        <rect x="360" y="606" width="304" height="140" rx="30" />
+        <rect x="688" y="606" width="140" height="140" rx="30" />
+    </g>
+    <rect x="524" y="278" width="304" height="140" rx="30" fill="#41cf7d" />
+</svg>

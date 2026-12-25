@@ -1,46 +1,78 @@
 [package]
-name = "tauri_app"
-version = "0.0.0"
-description = "KeyBoard"
-authors = ["hugstars"]
-license = ""
-repository = ""
+name = "web_keyboard"
+version = "1.0.0"
+description = "Web KeyBoard 局域网屏幕与虚拟键盘控制"
+authors = ["HugStars"]
+license = "MIT"
+repository = "https://github.com/HugStars/Web_Keyboard"
 edition = "2021"
 
-
-# 有关更多keys及其定义，请访问https://doc.rust-lang.org/cargo/reference/manifest.html
-[build-dependencies]
-tauri-build = { version = "1.5", features = [] }
-
+[[bin]]
+name = "Web_Keyboard"
+path = "src/main.rs"
 
 [dependencies]
-tauri = { version = "1.5", features = [ "system-tray", "api-all"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-window-shadows = "0.2.1"
-axum = { version = "0.6.18", features = ["headers"] }
+axum = { version = "0.6.18", features = ["headers", "ws"] }
 local_ipaddress = "0.1.3"
 enigo = "0.1.3"
 winreg = "0.7"
 screenshots = "0.8.10"
 image = { version = "0.24.7", features = ["jpeg_rayon"] }
-jpeg-encoder = "0.7" 
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 bytes = "1"
 async-stream = "0.3"
 futures-util = "0.3"
 tokio-tungstenite = "0.20"
+hyper = { version = "0.14", features = ["server", "http1", "tcp", "stream"] }
+tower = { version = "0.4", features = ["util"] }
+rayon = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = "0.13"
+qrcodegen = "1.8"
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_Variant",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging"
+] }
+windows-capture = "1.5.0"
 
+# JPEG 编码与原生界面在 debug 构建下也需要优化，避免耗时和卡顿
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
 
-[features]
-# 该功能用于生产版本或"devPath"指向文件系统时
-# DO NOT REMOVE!!
-custom-protocol = ["tauri/custom-protocol"]
-
+[profile.dev.package.web_keyboard]
+opt-level = 2
 
 [profile.release]
-panic = "abort"
+panic = "unwind"
 codegen-units = 1
 lto = true
-opt-level = "s" 
+opt-level = "s"
 strip = true

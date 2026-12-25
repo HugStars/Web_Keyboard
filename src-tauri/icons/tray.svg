@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+    <!-- 深灰中性圆角底（无细描边，避免小尺寸发虚） -->
+    <rect width="256" height="256" rx="56" fill="#222222"/>
+
+    <!-- 3 列 × 2 行正方形键帽网格：键帽 54，间距 15；长键 = 2 × 54 + 15 = 123 -->
+    <g fill="#f7f9fb">
+        <rect x="32" y="66" width="54" height="54" rx="13"/>
+        <rect x="101" y="66" width="54" height="54" rx="13"/>
+        <rect x="170" y="66" width="54" height="54" rx="13"/>
+        <rect x="32" y="135" width="54" height="54" rx="13"/>
+    </g>
+    <rect x="101" y="135" width="123" height="54" rx="13" fill="#41cf7d"/>
+</svg>

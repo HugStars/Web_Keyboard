@@ -1,5 +1,39 @@
 use enigo::Key;
 
+/// 收缩进程工作集，让空闲时任务管理器内存显示回落
+pub(crate) fn trim_working_set() {
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessWorkingSetSize(
+            hprocess: *mut std::ffi::c_void,
+            min: usize,
+            max: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// 当前 Unix 毫秒时间戳
+/// @returns {u64} 毫秒时间戳
+pub(crate) fn epoch_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 获取本机局域网 IP，失败时返回 None
+/// @returns {Option<String>} 本机 IP 字符串
+pub fn local_ip() -> Option<String> {
+    use std::net::UdpSocket;
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip().to_string())
+}
+
 // - 键盘映射
 pub fn string_to_key(k: &str) -> Option<Key> {
     match k {
