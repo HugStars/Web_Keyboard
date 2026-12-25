@@ -1,332 +1,423 @@
+//! 屏幕采集与视频帧分发。
+//! 采集线程只保留最新一帧，通过 watch 通道分发给所有 WebSocket 订阅者，慢客户端自动丢旧帧。
+
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
-use jpeg_encoder::{ColorType, Encoder};
-use screenshots::Screen;
-use tokio::{
-    net::TcpListener,
-    spawn,
-    sync::{broadcast, Mutex},
-    task::{spawn_blocking, JoinHandle},
-};
-use tokio_tungstenite::accept_async;
-use futures_util::{SinkExt, StreamExt};
+use tokio::sync::{watch, Mutex};
 
-struct StreamServerState {
-    shutdown_tx: broadcast::Sender<bool>,
-    capture_handle: JoinHandle<()>,
-    ws_handle: JoinHandle<()>,
-    ws_url: String,
-}
+use crate::capture::FastCapture;
+use crate::jpeg_encode;
+use crate::utils::local_ip;
 
-static STREAM_SERVER: Mutex<Option<StreamServerState>> = Mutex::const_new(None);
-static STREAM_RUNNING: AtomicBool = AtomicBool::new(false);
-static FRAME_SENDER: Mutex<Option<broadcast::Sender<Vec<u8>>>> = Mutex::const_new(None);
+/// 二进制帧头长度
+pub const FRAME_HEADER_LEN: usize = 20;
+/// 视频帧消息类型
+const FRAME_TYPE_VIDEO: u8 = 1;
+/// 默认采集帧率
+const DEFAULT_FPS: u32 = 30;
+/// 默认 JPEG 质量
+const DEFAULT_QUALITY: u8 = 60;
 
-#[derive(Clone)]
+/// 屏幕流配置
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamConfig {
     pub fps: u32,
     pub quality: u8,
 }
 
 impl Default for StreamConfig {
+    /// 默认 15fps / 质量 70
+    /// @returns {StreamConfig} 默认配置
     fn default() -> Self {
-        Self { fps: 24, quality: 40 }
-    }
-}
-
-pub async fn init_stream_server() {
-    init_stream_with_config(StreamConfig::default()).await;
-}
-
-pub async fn init_stream_with_config(config: StreamConfig) {
-    if STREAM_RUNNING.load(Ordering::Relaxed) {
-        return;
-    }
-
-    let (frame_tx, _) = broadcast::channel::<Vec<u8>>(32);
-    let (shutdown_tx, _) = broadcast::channel(1);
-
-    {
-        let mut frame_sender_guard = FRAME_SENDER.lock().await;
-        *frame_sender_guard = Some(frame_tx.clone());
-    }
-
-    let capture_tx = frame_tx.clone();
-    let shutdown_rx = shutdown_tx.subscribe();
-
-    let capture_handle = spawn(async move {
-        capture_loop(capture_tx, shutdown_rx, config).await;
-    });
-
-    let ws_shutdown_rx = shutdown_tx.subscribe();
-    let ws_frame_tx = frame_tx.clone();
-    
-    let ws_handle = spawn(async move {
-        ws_server_loop(ws_shutdown_rx, ws_frame_tx).await;
-    });
-
-    let ip = local_ip().unwrap_or_else(|| "127.0.0.1".into());
-    let ws_url = format!("ws://{}:8766", ip);
-
-    println!("{} WebSocket stream initialized at: {}", now_str(), ws_url);
-
-    STREAM_RUNNING.store(true, Ordering::Relaxed);
-
-    let mut guard = STREAM_SERVER.lock().await;
-    *guard = Some(StreamServerState {
-        shutdown_tx,
-        capture_handle,
-        ws_handle,
-        ws_url,
-    });
-}
-
-pub async fn start_stream_server(config: StreamConfig) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    if STREAM_RUNNING.load(Ordering::Relaxed) {
-        if let Some(url) = get_stream_url().await {
-            return Ok(url);
+        Self {
+            fps: DEFAULT_FPS,
+            quality: DEFAULT_QUALITY,
         }
     }
+}
 
-    init_stream_with_config(config).await;
-    
-    if let Some(url) = get_stream_url().await {
-        Ok(url)
-    } else {
-        Err("Failed to start stream server".into())
+impl StreamConfig {
+    /// 规整配置到可用范围
+    /// @param {u32} fps 期望帧率
+    /// @param {u8} quality 期望 JPEG 质量
+    /// @returns {StreamConfig} 规整后的配置
+    pub fn clamped(fps: u32, quality: u8) -> Self {
+        Self {
+            fps: fps.clamp(1, 60),
+            quality: quality.clamp(20, 95),
+        }
     }
 }
 
-pub fn is_stream_running() -> bool {
-    STREAM_RUNNING.load(Ordering::Relaxed)
+/// 带协议头的视频帧
+pub struct FrameData {
+    /// 20 字节帧头 + JPEG 数据，可直接作为 WebSocket 二进制消息发送
+    pub wire: Vec<u8>,
 }
 
-pub async fn get_stream_url() -> Option<String> {
-    let guard = STREAM_SERVER.lock().await;
-    guard.as_ref().map(|s| s.ws_url.clone())
+struct StreamHandle {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+    monitor: usize,
 }
 
-pub async fn stop_stream_server() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut guard = STREAM_SERVER.lock().await;
-    let state = guard.take();
-    if state.is_none() {
-        STREAM_RUNNING.store(false, Ordering::Relaxed);
-        return Err("Stream server is not running".into());
-    }
+static STREAM: Mutex<Option<StreamHandle>> = Mutex::const_new(None);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static STREAM_FPS: AtomicU32 = AtomicU32::new(DEFAULT_FPS);
+static STREAM_QUALITY: AtomicU32 = AtomicU32::new(DEFAULT_QUALITY as u32);
+static FRAME_TX: OnceLock<watch::Sender<Option<Arc<FrameData>>>> = OnceLock::new();
+static LAST_CAPTURE_US: AtomicU64 = AtomicU64::new(0);
+static LAST_ENCODE_US: AtomicU64 = AtomicU64::new(0);
+static FRAMES_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// 全局帧序号，配置切换重启采集线程时也不重置，避免客户端当作旧帧丢弃
+static FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
 
-    let state = state.unwrap();
-    let _ = state.shutdown_tx.send(true);
+/// 获取全局帧分发器
+/// @returns {&'static watch::Sender<Option<Arc<FrameData>>>} watch 发送端
+fn frame_sender() -> &'static watch::Sender<Option<Arc<FrameData>>> {
+    FRAME_TX.get_or_init(|| watch::channel(None).0)
+}
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let _ = state.capture_handle.await;
-        let _ = state.ws_handle.await;
-    }).await.ok();
+/// 启动或返回屏幕流地址（兼容旧接口）
+/// @param {StreamConfig} config 流配置
+/// @returns {Result<String, String>} 成功返回 WebSocket 地址
+pub async fn start_stream_server(config: StreamConfig) -> Result<String, String> {
+    let mut guard = STREAM.lock().await;
+    ensure_started_locked(&mut guard, config).await?;
+    Ok(stream_url())
+}
 
-    STREAM_RUNNING.store(false, Ordering::Relaxed);
-
-    {
-        let mut frame_sender_guard = FRAME_SENDER.lock().await;
-        *frame_sender_guard = None;
-    }
-
-    println!("{} Stream server stopped", now_str());
+/// 停止屏幕流采集线程
+/// @returns {Result<(), String>} 未运行时返回错误
+pub async fn stop_stream_server() -> Result<(), String> {
+    let mut guard = STREAM.lock().await;
+    let handle = guard.take().ok_or_else(|| "Stream server is not running".to_string())?;
+    stop_handle(handle).await;
+    RUNNING.store(false, Ordering::Relaxed);
+    let _ = frame_sender().send_replace(None);
+    drop(guard);
+    crate::utils::trim_working_set();
     Ok(())
 }
 
-async fn ws_server_loop(
-    mut shutdown_rx: broadcast::Receiver<bool>,
-    frame_tx: broadcast::Sender<Vec<u8>>,
-) {
-    let listener = match TcpListener::bind("0.0.0.0:8766").await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("{} Failed to bind WebSocket server: {:?}", now_str(), e);
-            return;
-        }
-    };
-    println!("{} WebSocket server listening on 0.0.0.0:8766", now_str());
-
-    loop {
-        tokio::select! {
-            result = listener.accept() => {
-                match result {
-                    Ok((stream, addr)) => {
-                        println!("{} New connection from: {}", now_str(), addr);
-                        let ws_frame_tx = frame_tx.clone();
-                        spawn(async move {
-                            if let Ok(ws_stream) = accept_async(stream).await {
-                                handle_ws_client(ws_stream, ws_frame_tx).await;
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        eprintln!("{} Accept error: {:?}", now_str(), e);
-                    }
-                }
-            }
-            _ = shutdown_rx.recv() => {
-                println!("{} WebSocket server shutting down", now_str());
-                break;
-            }
-        }
-    }
-}
-
-async fn handle_ws_client(
-    ws_stream: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    frame_tx: broadcast::Sender<Vec<u8>>,
-) {
-    let (mut sender, mut receiver) = ws_stream.split();
-    let mut rx = frame_tx.subscribe();
-    let mut frame_count = 0;
-
-    println!("{} WebSocket client connected", now_str());
-
-    loop {
-        tokio::select! {
-            result = rx.recv() => {
-                match result {
-                    Ok(frame) => {
-                        if frame.is_empty() {
-                            continue;
-                        }
-
-                        frame_count += 1;
-                        if frame_count % 30 == 0 {
-                            println!("{} WS sent frame {} ({} bytes)", now_str(), frame_count, frame.len());
-                        }
-
-                        if let Err(e) = sender.send(tokio_tungstenite::tungstenite::Message::Binary(frame)).await {
-                            eprintln!("{} WS send error: {:?}", now_str(), e);
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("{} WS rx.recv() error: {:?}", now_str(), e);
-                        break;
-                    }
-                }
-            }
-            result = receiver.next() => {
-                match result {
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => {
-                        eprintln!("{} WS recv error: {:?}", now_str(), e);
-                        break;
-                    }
-                    None => {
-                        println!("{} WebSocket client disconnected (total frames: {})", now_str(), frame_count);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn now_str() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    let ms = now.as_millis();
-    let sec = ms / 1000;
-    let ms_part = ms % 1000;
-    format!("[{:010}.{:03}]", sec, ms_part)
-}
-
-async fn capture_loop(
-    tx: broadcast::Sender<Vec<u8>>,
-    mut shutdown_rx: broadcast::Receiver<bool>,
+/// 订阅屏幕流，必要时按配置启动或重启采集
+/// @param {StreamConfig} config 订阅要求的流配置
+/// @returns {Result<watch::Receiver<Option<Arc<FrameData>>>, String>} 帧接收端
+pub async fn subscribe_video(
     config: StreamConfig,
-) {
-    println!("{} Capture loop started (fps: {}, quality: {})", now_str(), config.fps, config.quality);
+) -> Result<watch::Receiver<Option<Arc<FrameData>>>, String> {
+    let mut guard = STREAM.lock().await;
+    ensure_started_locked(&mut guard, config).await?;
+    Ok(frame_sender().subscribe())
+}
 
-    let screen = match Screen::from_point(0, 0) {
-        Ok(s) => {
-            println!("{} Screen: {}x{}", now_str(), s.display_info.width, s.display_info.height);
-            s
+/// 查询屏幕流是否正在运行
+/// @returns {bool} 是否运行中
+pub fn is_stream_running() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
+
+/// 构造运行统计 JSON 字符串
+/// @returns {String} 包含捕获后端、耗时与帧数
+pub fn stats_json() -> String {
+    let subscribers = frame_sender().receiver_count();
+    format!(
+        "{{\"running\":{},\"backend\":\"{}\",\"subscribers\":{},\"frames\":{},\"capture_ms\":{:.2},\"encode_ms\":{:.2}}}",
+        is_stream_running(),
+        crate::capture::backend_name(),
+        subscribers,
+        FRAMES_TOTAL.load(Ordering::Relaxed),
+        LAST_CAPTURE_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        LAST_ENCODE_US.load(Ordering::Relaxed) as f64 / 1000.0
+    )
+}
+
+/// 获取当前屏幕流 WebSocket 地址
+/// @returns {String} ws://ip:8765/ws
+pub fn stream_url() -> String {
+    let ip = local_ip().unwrap_or_else(|| "127.0.0.1".to_string());
+    format!("ws://{}:{}/ws", ip, crate::command_ws::server_port())
+}
+
+/// 在持锁状态下确保采集线程以指定配置运行
+/// @param {&mut Option<StreamHandle>} guard 当前流句柄
+/// @param {StreamConfig} config 目标配置
+/// @returns {Result<(), String>} 启动结果
+async fn ensure_started_locked(
+    guard: &mut Option<StreamHandle>,
+    config: StreamConfig,
+) -> Result<(), String> {
+    let config = StreamConfig::clamped(config.fps, config.quality);
+    let monitor = crate::capture::selected_monitor_index();
+    let need_restart = match guard.as_ref() {
+        Some(handle) => {
+            handle.monitor != monitor
+                || handle.stop.load(Ordering::Relaxed)
+                || handle
+                    .join
+                    .as_ref()
+                    .map(|join| join.is_finished())
+                    .unwrap_or(true)
         }
-        Err(e) => {
-            eprintln!("{} Screen error: {:?}", now_str(), e);
-            return;
-        }
+        None => true,
     };
 
-    let interval_ms = 1000 / config.fps as u64;
-    let capture_tx = tx.clone();
-    let quality = config.quality;
-    let screen_clone = screen.clone();
+    if !need_restart {
+        let previous_fps = STREAM_FPS.swap(config.fps, Ordering::Relaxed);
+        let previous_quality =
+            STREAM_QUALITY.swap(config.quality as u32, Ordering::Relaxed) as u8;
+        if previous_fps != config.fps || previous_quality != config.quality {
+            println!(
+                "[stream] 配置热更新 (fps: {}, quality: {})，复用现有采集线程",
+                config.fps, config.quality
+            );
+        }
+        return Ok(());
+    }
 
-    spawn_blocking(move || {
-        let mut capture_count = 0;
-        let screen_width = screen_clone.display_info.width;
-        let screen_height = screen_clone.display_info.height;
-        let rgb_buf_size = (screen_width * screen_height * 3) as usize;
-        let mut rgb_buf = Vec::with_capacity(rgb_buf_size);
-        let mut jpeg_buf = Vec::with_capacity(1024 * 1024);
-        
+    if let Some(handle) = guard.take() {
+        stop_handle(handle).await;
+        crate::utils::trim_working_set();
+    }
+
+    STREAM_FPS.store(config.fps, Ordering::Relaxed);
+    STREAM_QUALITY.store(config.quality as u32, Ordering::Relaxed);
+    let tx = frame_sender().clone();
+    let _ = tx.send_replace(None);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let join = std::thread::Builder::new()
+        .name("screen-stream".to_string())
+        .spawn(move || capture_loop(monitor, tx, thread_stop))
+        .map_err(|e| format!("启动屏幕采集线程失败: {}", e))?;
+
+    *guard = Some(StreamHandle {
+        stop: stop.clone(),
+        join: Some(join),
+        monitor,
+    });
+    RUNNING.store(true, Ordering::Relaxed);
+    println!(
+        "[stream] 屏幕流已启动 (monitor: {}, fps: {}, quality: {})",
+        monitor, config.fps, config.quality
+    );
+
+    // 无订阅者持续 1.5 秒后自动停止采集线程并释放 GDI/位图资源
+    let watchdog_stop = stop;
+    let watchdog_tx = frame_sender().clone();
+    tokio::spawn(async move {
+        let mut idle_ticks = 0u32;
         loop {
-            let start_time = std::time::Instant::now();
-            
-            match screen_clone.capture() {
-                Ok(image) => {
-                    let width = image.width();
-                    let height = image.height();
-                    let raw = image.into_vec();
-
-                    rgb_buf.clear();
-                    for rgba in raw.chunks(4) {
-                        rgb_buf.push(rgba[0]);
-                        rgb_buf.push(rgba[1]);
-                        rgb_buf.push(rgba[2]);
-                    }
-
-                    jpeg_buf.clear();
-                    let encoder = Encoder::new(&mut jpeg_buf, quality);
-
-                    if let Err(e) = encoder.encode(&rgb_buf, width as u16, height as u16, ColorType::Rgb) {
-                        eprintln!("{} JPEG encode error: {:?}", now_str(), e);
-                        std::thread::sleep(Duration::from_millis(interval_ms));
-                        continue;
-                    }
-
-                    let frame_size = jpeg_buf.len();
-                    let elapsed = start_time.elapsed().as_millis();
-                    
-                    if capture_tx.send(jpeg_buf.clone()).is_err() {
-                        eprintln!("{} Frame dropped - no subscribers", now_str());
-                    } else {
-                        capture_count += 1;
-                        if capture_count % 30 == 0 {
-                            println!("{} Frame {} ({}ms, {} bytes)", 
-                                now_str(), capture_count, elapsed, frame_size);
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("{} capture failed: {:?}", now_str(), e);
-                }
-            }
-
-            if shutdown_rx.try_recv().is_ok() {
-                println!("{} Capture loop shutting down (total: {})", now_str(), capture_count);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if watchdog_stop.load(Ordering::Relaxed) {
+                let _ = cleanup_stream(&watchdog_stop, false).await;
                 break;
             }
-
-            let elapsed = start_time.elapsed().as_millis() as u64;
-            if elapsed < interval_ms {
-                std::thread::sleep(Duration::from_millis(interval_ms - elapsed));
+            if watchdog_tx.receiver_count() == 0 {
+                idle_ticks += 1;
+                if idle_ticks >= 3 {
+                    if cleanup_stream(&watchdog_stop, true).await {
+                        break;
+                    }
+                    idle_ticks = 0;
+                }
+            } else {
+                idle_ticks = 0;
             }
         }
     });
+
+    Ok(())
 }
 
-pub fn local_ip() -> Option<String> {
-    use std::net::UdpSocket;
-    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("8.8.8.8:80").ok()?;
-    s.local_addr().ok().map(|a| a.ip().to_string())
+/// 仅清理仍对应当前采集线程的流句柄
+/// @param {&Arc<AtomicBool>} expected 启动时对应的停止标记
+/// @param {bool} require_idle 是否要求当前确实没有订阅者
+/// @returns {bool} 是否已完成清理
+async fn cleanup_stream(expected: &Arc<AtomicBool>, require_idle: bool) -> bool {
+    let mut guard = STREAM.lock().await;
+    let is_current = match guard.as_ref() {
+        Some(handle) => Arc::ptr_eq(&handle.stop, expected),
+        None => false,
+    };
+    if !is_current {
+        return false;
+    }
+    if require_idle && frame_sender().receiver_count() != 0 {
+        return false;
+    }
+
+    if let Some(handle) = guard.take() {
+        stop_handle(handle).await;
+    }
+    RUNNING.store(false, Ordering::Relaxed);
+    let _ = frame_sender().send_replace(None);
+    println!("[stream] 无订阅者或采集线程已结束，采集线程已停止并释放资源");
+    drop(guard);
+    crate::utils::trim_working_set();
+    true
 }
+
+
+/// 停止并等待采集线程退出
+/// @param {StreamHandle} handle 要停止的流句柄
+async fn stop_handle(handle: StreamHandle) {
+    handle.stop.store(true, Ordering::Relaxed);
+    if let Some(join) = handle.join {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                let _ = join.join();
+            }),
+        )
+        .await;
+    }
+}
+
+/// 采集线程主循环：无人订阅时休眠，有订阅时按热更新后的帧率与质量采集画面
+/// @param {usize} monitor 显示器序号
+/// @param {watch::Sender<Option<Arc<FrameData>>>} tx 帧分发器
+/// @param {Arc<AtomicBool>} stop 停止标记
+fn capture_loop(
+    monitor: usize,
+    tx: watch::Sender<Option<Arc<FrameData>>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut capture = match FastCapture::new_monitor(monitor) {
+        Ok(capture) => capture,
+        Err(e) => {
+            eprintln!("[stream] 初始化显示器 {} 捕获失败: {}", monitor, e);
+            stop.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let width = capture.width() as u32;
+    let height = capture.height() as u32;
+    let mut jpeg_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
+    let mut next_frame = Instant::now();
+    let mut active_fps = STREAM_FPS.load(Ordering::Relaxed).max(1);
+
+    println!(
+        "[stream] 采集线程启动，显示器 {} {}x{}，目标 {}fps / 质量 {}",
+        monitor,
+        width,
+        height,
+        active_fps,
+        STREAM_QUALITY.load(Ordering::Relaxed)
+    );
+
+    while !stop.load(Ordering::Relaxed) {
+        if tx.receiver_count() == 0 {
+            std::thread::sleep(Duration::from_millis(80));
+            next_frame = Instant::now();
+            continue;
+        }
+
+        let fps = STREAM_FPS.load(Ordering::Relaxed).max(1);
+        let quality = STREAM_QUALITY.load(Ordering::Relaxed).min(255) as u8;
+        if fps != active_fps {
+            active_fps = fps;
+            next_frame = Instant::now();
+        }
+        let interval = Duration::from_millis(1000 / fps.max(1) as u64);
+
+        let capture_started = Instant::now();
+        let captured = capture.capture();
+        let capture_us = capture_started.elapsed().as_micros() as u64;
+        LAST_CAPTURE_US.store(capture_us, Ordering::Relaxed);
+        match captured {
+            Ok(pixels) => {
+                let frame_width = width as u16;
+                let frame_height = height as u16;
+                let encode_started = Instant::now();
+                let encode_result = jpeg_encode::encode_bgra(
+                    pixels,
+                    width,
+                    height,
+                    quality,
+                    &mut jpeg_buf,
+                );
+                LAST_ENCODE_US.store(
+                    encode_started.elapsed().as_micros() as u64,
+                    Ordering::Relaxed,
+                );
+                match encode_result {
+                    Ok(()) => {
+                        let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                        let wire = build_frame_wire(
+                            seq,
+                            crate::utils::epoch_ms(),
+                            frame_width,
+                            frame_height,
+                            quality,
+                            &jpeg_buf,
+                        );
+                        let frame = Arc::new(FrameData { wire });
+                        let _ = tx.send_replace(Some(frame));
+                        FRAMES_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        eprintln!("[stream] {}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[stream] 屏幕采集失败: {}", e);
+            }
+        }
+
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        next_frame += interval;
+        let now = Instant::now();
+        if next_frame <= now {
+            next_frame = now;
+        } else {
+            std::thread::sleep(next_frame - now);
+        }
+    }
+
+    let _ = tx.send_replace(None);
+    println!("[stream] 采集线程退出");
+}
+
+/// 组装视频帧协议头与 JPEG 载荷
+/// @param {u32} seq 帧序号
+/// @param {u64} captured_at_ms 采集时间（Unix 毫秒）
+/// @param {u16} width 画面宽度
+/// @param {u16} height 画面高度
+/// @param {u8} quality JPEG 质量
+/// @param {&[u8]} jpeg JPEG 字节
+/// @returns {Vec<u8>} 完整二进制消息
+fn build_frame_wire(
+    seq: u32,
+    captured_at_ms: u64,
+    width: u16,
+    height: u16,
+    quality: u8,
+    jpeg: &[u8],
+) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(FRAME_HEADER_LEN + jpeg.len());
+    wire.push(FRAME_TYPE_VIDEO);
+    wire.extend_from_slice(&seq.to_be_bytes());
+    wire.extend_from_slice(&captured_at_ms.to_be_bytes());
+    wire.extend_from_slice(&width.to_be_bytes());
+    wire.extend_from_slice(&height.to_be_bytes());
+    wire.push(quality);
+    // bit0 表示关键帧，JPEG 每帧都可独立解码
+    wire.push(0x01);
+    wire.push(0);
+    debug_assert_eq!(wire.len(), FRAME_HEADER_LEN);
+    wire.extend_from_slice(jpeg);
+    wire
+}
+
