@@ -3,7 +3,7 @@ name = "web_keyboard"
 version = "1.0.0"
 description = "Web KeyBoard 局域网屏幕与虚拟键盘控制"
 authors = ["HugStars"]
-license = "MIT"
+license-file = "../LICENSE"
 repository = "https://github.com/HugStars/Web_Keyboard"
 edition = "2021"
 

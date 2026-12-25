@@ -3,7 +3,7 @@
     "private": true,
     "version": "1.0.0",
     "type": "module",
-    "license": "MIT",
+    "license": "SEE LICENSE IN LICENSE",
     "author": "HugStars",
     "scripts": {
         "dev": "pnpm web:build && cargo run --manifest-path src-tauri/Cargo.toml",

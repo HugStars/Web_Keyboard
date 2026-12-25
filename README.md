@@ -5,7 +5,11 @@
 - 官网：[https://keyboard.hugstars.top](https://keyboard.hugstars.top)
 - 版本记录：[VERSION.md](./VERSION.md)
 
-> 完整使用方法、各功能说明、界面效果模拟与在线演示请前往官网查看；官网提供新版控制端的前端模拟界面，可以先在线体验再下载。
+<p align="center">
+    <a href="https://keyboard.hugstars.top">
+        <strong style="color: #0d7a43; font-weight: 700;">完整使用方法、各功能说明、界面效果模拟与在线演示请前往官网查看；官网提供新版控制端的前端模拟界面，可以先在线体验再下载。</strong>
+    </a>
+</p>
 
 ## 核心特性
 
@@ -58,6 +62,8 @@ HTTP / HTTPS 首选端口被其他程序占用时会自动向后顺延寻找可�
 
 ## License
 
-MIT © [2024] [HugStars]
+本项目采用 [MITNC-1.0（MIT + NO CLAUDE License）](./LICENSE) 协议；完整条款与适用说明见 [LICENSE](./LICENSE)。
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+MITNC-1.0 © [2024-2026] [HugStars]
+
+Copyright (c) 2024-2026 HugStars. Third-party dependencies remain under their respective licenses.
