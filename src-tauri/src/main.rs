@@ -94,29 +94,15 @@ fn main() {
                 ports.http_port, ports.https_port
             ));
             let ip = command_sys::get_local_ip();
-            let http_base = format!("http://{}:{}", ip, ports.http_port);
-            let https_base = if ports.https_port != 0 {
-                format!("https://{}:{}", ip, ports.https_port)
-            } else {
-                String::new()
-            };
-            let screen_https = if https_base.is_empty() {
-                format!("{}/screen_stream", http_base)
-            } else {
-                format!("{}/screen_stream", https_base)
-            };
-            let keyboard_https = if https_base.is_empty() {
-                format!("{}/keyboard", http_base)
-            } else {
-                format!("{}/keyboard", https_base)
-            };
+            let (screen_https, screen_http, keyboard_https, keyboard_http) =
+                command_ws::build_access_urls(&ip, ports.http_port, ports.https_port);
             (
                 ports.http_port,
                 ports.https_port,
                 screen_https,
-                format!("{}/screen_stream", http_base),
+                screen_http,
                 keyboard_https,
-                format!("{}/keyboard", http_base),
+                keyboard_http,
                 None,
             )
         }

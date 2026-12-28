@@ -53,6 +53,11 @@ use windows::{
                 UnitPixel,
             },
         },
+        NetworkManagement::IpHelper::{
+            CancelMibChangeNotify2, NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
+            MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+        },
+        Networking::WinSock::AF_UNSPEC,
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             LibraryLoader::GetModuleHandleW,
@@ -73,11 +78,11 @@ use windows::{
                 RegisterClassW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
                 ShowWindow, TrackPopupMenu, TranslateMessage, HTCLIENT, HTCAPTION, ICONINFO,
                 IDC_ARROW, IDC_HAND, IDI_APPLICATION, MF_STRING, MSG, SC_MAXIMIZE, SC_SIZE, SW_HIDE,
-                SW_RESTORE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP, WM_CHAR,
-                WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-                WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP,
-                WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED, WM_TIMER,
-                WS_EX_APPWINDOW, WS_POPUP,
+                SW_RESTORE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_ACTIVATE, WM_APP,
+                WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+                WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT,
+                WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED,
+                WM_TIMER, WS_EX_APPWINDOW, WS_POPUP,
             },
         },
     },
@@ -99,6 +104,8 @@ const WM_CLIENT_EVENT: u32 = WM_APP + 2;
 const WM_ACTIVATE_EXISTING: u32 = WM_APP + 3;
 /// 管理员自启后台任务完成消息
 const WM_AUTOSTART_DONE: u32 = WM_APP + 4;
+/// 系统网络接口变化消息
+const WM_NETWORK_CHANGED: u32 = WM_APP + 5;
 /// 单实例互斥体名称（当前用户会话内唯一）
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\WebKeyBoardSingleInstance";
 /// 主窗口注册类名
@@ -119,6 +126,8 @@ const TIMER_ACCESS_MODE: usize = 6;
 const TIMER_TRAY_RETRY: usize = 7;
 /// 自启弹层与加载 Toast 的过渡动画定时器
 const TIMER_AUTOSTART: usize = 8;
+/// 网络变化防抖刷新定时器
+const TIMER_NETWORK_REFRESH: usize = 9;
 /// 自启方式弹出层左上角位置
 const AUTOSTART_MENU_X: f32 = 148.0;
 /// 自启方式弹出层顶部位置
@@ -152,6 +161,10 @@ static CLIENT_EVENT: Mutex<Option<(u32, Option<String>)>> = Mutex::new(None);
 static AUTOSTART_JOB_RESULT: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 /// 操作提示 Toast 触发代次（每次显示新提示时递增）
 static NOTICE_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// 系统网络接口变化通知句柄，0 表示未监听
+static NETWORK_NOTIFY_HANDLE: AtomicIsize = AtomicIsize::new(0);
+/// 系统 IP 地址变化通知句柄，0 表示未监听
+static ADDRESS_NOTIFY_HANDLE: AtomicIsize = AtomicIsize::new(0);
 /// 托盘图标 ID
 const TRAY_ICON_ID: u32 = 1;
 /// 客户端逻辑宽度
@@ -1076,6 +1089,48 @@ fn rebuild_qr_codes(state: &mut AppState) {
     state.qr_keyboard_http = keyboard_http;
 }
 
+/// 将新地址写入界面状态并重建二维码，地址未变化时返回 false
+/// @param {(String, String, String, String)} urls 屏幕 HTTPS、屏幕 HTTP、键盘 HTTPS、键盘 HTTP
+/// @returns {bool} 地址是否发生变化
+fn apply_access_urls(urls: (String, String, String, String)) -> bool {
+    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    let changed = guard.screen_url_https != urls.0
+        || guard.screen_url_http != urls.1
+        || guard.keyboard_url_https != urls.2
+        || guard.keyboard_url_http != urls.3;
+    if !changed {
+        return false;
+    }
+    guard.screen_url_https = urls.0;
+    guard.screen_url_http = urls.1;
+    guard.keyboard_url_https = urls.2;
+    guard.keyboard_url_http = urls.3;
+    rebuild_qr_codes(&mut guard);
+    true
+}
+
+/// 重新获取局域网 IP，地址变化时同步刷新访问地址、二维码与 HTTPS 证书
+/// @returns {bool} 访问地址是否发生变化
+fn refresh_access_info() -> bool {
+    let ip = command_sys::get_local_ip();
+    let (http_port, https_port) = {
+        let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        (guard.http_port, guard.https_port)
+    };
+    if http_port == 0 && https_port == 0 {
+        return false;
+    }
+    let urls = command_ws::build_access_urls(&ip, http_port, https_port);
+    if !apply_access_urls(urls) {
+        return false;
+    }
+    if let Err(err) = command_ws::refresh_https_certificate(&ip) {
+        crate::logging::warn(&format!("刷新 HTTPS 证书失败: {}", err));
+    }
+    crate::logging::info(&format!("局域网 IP 已更新: {}", ip));
+    true
+}
+
 /// 启动操作提示 Toast 的进入 / 停留 / 退出动画计时
 fn arm_notice_timer() {
     NOTICE_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1210,6 +1265,119 @@ pub fn notify_clients_changed(count: u32, connected: bool, peer: &str) {
             );
         }
     }
+}
+
+/// 向主窗口投递系统网络变化通知（由系统回调线程调用）
+fn post_network_changed() {
+    let raw = MAIN_HWND.load(AtomicOrdering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut c_void)),
+            WM_NETWORK_CHANGED,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+/// 系统网络接口变化回调
+/// @param {*const c_void} _context 调用方上下文
+/// @param {*const MIB_IPINTERFACE_ROW} _row 发生变化的接口行
+/// @param {MIB_NOTIFICATION_TYPE} _notification 通知类型
+unsafe extern "system" fn network_interface_changed(
+    _context: *const c_void,
+    _row: *const MIB_IPINTERFACE_ROW,
+    _notification: MIB_NOTIFICATION_TYPE,
+) {
+    post_network_changed();
+}
+
+/// 系统单播 IP 地址变化回调
+/// @param {*const c_void} _context 调用方上下文
+/// @param {*const MIB_UNICASTIPADDRESS_ROW} _row 发生变化的地址行
+/// @param {MIB_NOTIFICATION_TYPE} _notification 通知类型
+unsafe extern "system" fn unicast_address_changed(
+    _context: *const c_void,
+    _row: *const MIB_UNICASTIPADDRESS_ROW,
+    _notification: MIB_NOTIFICATION_TYPE,
+) {
+    post_network_changed();
+}
+
+/// 注册系统网络接口变化通知
+fn start_interface_watch() {
+    if NETWORK_NOTIFY_HANDLE.load(AtomicOrdering::Relaxed) != 0 {
+        return;
+    }
+    let mut handle = HANDLE(null_mut());
+    let result = unsafe {
+        NotifyIpInterfaceChange(
+            AF_UNSPEC,
+            Some(network_interface_changed),
+            None,
+            false,
+            &mut handle,
+        )
+    };
+    if result == ERROR_SUCCESS && !handle.0.is_null() {
+        NETWORK_NOTIFY_HANDLE.store(handle.0 as isize, AtomicOrdering::Relaxed);
+    } else {
+        crate::logging::warn(&format!("启动网络接口变化监听失败: {}", result.0));
+    }
+}
+
+/// 注册系统单播 IP 地址变化通知
+fn start_address_watch() {
+    if ADDRESS_NOTIFY_HANDLE.load(AtomicOrdering::Relaxed) != 0 {
+        return;
+    }
+    let mut handle = HANDLE(null_mut());
+    let result = unsafe {
+        NotifyUnicastIpAddressChange(
+            AF_UNSPEC,
+            Some(unicast_address_changed),
+            None,
+            false,
+            &mut handle,
+        )
+    };
+    if result == ERROR_SUCCESS && !handle.0.is_null() {
+        ADDRESS_NOTIFY_HANDLE.store(handle.0 as isize, AtomicOrdering::Relaxed);
+    } else {
+        crate::logging::warn(&format!("启动 IP 地址变化监听失败: {}", result.0));
+    }
+}
+
+/// 开始监听系统网络接口与 IP 地址变化（平时不轮询，仅变化时通知主窗口）
+fn start_network_watch() {
+    start_interface_watch();
+    start_address_watch();
+    if NETWORK_NOTIFY_HANDLE.load(AtomicOrdering::Relaxed) != 0
+        || ADDRESS_NOTIFY_HANDLE.load(AtomicOrdering::Relaxed) != 0
+    {
+        crate::logging::info("已开始监听系统网络变化");
+    }
+}
+
+/// 取消单个系统网络变化通知句柄
+/// @param {&AtomicIsize} slot 通知句柄槽位
+fn cancel_network_notify(slot: &AtomicIsize) {
+    let raw = slot.swap(0, AtomicOrdering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = CancelMibChangeNotify2(HANDLE(raw as *mut c_void));
+    }
+}
+
+/// 停止系统网络变化监听
+fn stop_network_watch() {
+    cancel_network_notify(&NETWORK_NOTIFY_HANDLE);
+    cancel_network_notify(&ADDRESS_NOTIFY_HANDLE);
 }
 
 /// 读取全局界面状态
@@ -3075,6 +3243,7 @@ unsafe fn repaint(hwnd: HWND) {
 /// 显示主窗口并置于前台
 /// @param {HWND} hwnd 窗口句柄
 unsafe fn show_main_window(hwnd: HWND) {
+    refresh_access_info();
     {
         let trusted = command_ws::is_ca_trusted();
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
@@ -4479,6 +4648,11 @@ unsafe fn handle_window_timer(hwnd: HWND, timer_id: usize) {
         if add_tray_icon(hwnd) {
             let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
         }
+    } else if timer_id == TIMER_NETWORK_REFRESH {
+        let _ = KillTimer(Some(hwnd), TIMER_NETWORK_REFRESH);
+        if refresh_access_info() {
+            repaint(hwnd);
+        }
     }
 }
 
@@ -4495,8 +4669,20 @@ unsafe extern "system" fn wnd_proc(
         return LRESULT(0);
     }
     match msg {
+        WM_ACTIVATE => {
+            // * 从其它窗口切回前台时刷新局域网地址
+            if (wparam.0 & 0xFFFF) != 0 && refresh_access_info() {
+                repaint(hwnd);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ACTIVATE_EXISTING => {
             show_main_window(hwnd);
+            LRESULT(0)
+        }
+        WM_NETWORK_CHANGED => {
+            // 防抖：合并连续的接口变化通知后再统一刷新
+            SetTimer(Some(hwnd), TIMER_NETWORK_REFRESH, 600, None);
             LRESULT(0)
         }
         WM_AUTOSTART_DONE => {
@@ -4709,6 +4895,8 @@ unsafe extern "system" fn wnd_proc(
             let _ = KillTimer(Some(hwnd), TIMER_ACCESS_MODE);
             let _ = KillTimer(Some(hwnd), TIMER_AUTOSTART);
             let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
+            let _ = KillTimer(Some(hwnd), TIMER_NETWORK_REFRESH);
+            stop_network_watch();
             MAIN_HWND.store(0, AtomicOrdering::Relaxed);
             remove_tray_icon(hwnd);
             PostQuitMessage(0);
@@ -4855,6 +5043,7 @@ pub fn run(options: UiOptions) -> Result<(), String> {
         )
         .map_err(|e| format!("创建窗口失败: {}", e))?;
         MAIN_HWND.store(hwnd.0 as isize, AtomicOrdering::Relaxed);
+        start_network_watch();
         if CLIENT_EVENT
             .lock()
             .map(|mut guard| guard.take().is_some())

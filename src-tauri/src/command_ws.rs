@@ -6,7 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -43,6 +43,10 @@ static HTTPS_PORT: AtomicU16 = AtomicU16::new(0);
 static CA_CERT_DER: OnceLock<Vec<u8>> = OnceLock::new();
 /// 本地根 CA 证书文件路径
 static CA_CERT_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// 当前 HTTPS TLS 接受器（IP 变化后热替换证书）
+static HTTPS_ACCEPTOR: OnceLock<RwLock<Option<tokio_rustls::TlsAcceptor>>> = OnceLock::new();
+/// 当前服务器证书覆盖的 SAN 列表
+static CERT_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 在线控制端统计（按来源 IP 去重）
 static ONLINE_CLIENTS: OnceLock<Mutex<HashMap<IpAddr, u32>>> = OnceLock::new();
 
@@ -584,6 +588,33 @@ pub fn append_access_key(url: &str) -> String {
     format!("{}{}k={}", url, separator, pin)
 }
 
+/// 根据局域网 IP 与端口构造屏幕 / 键盘访问地址
+/// @param {&str} ip 局域网 IP
+/// @param {u16} http_port HTTP 端口，0 表示未启用
+/// @param {u16} https_port HTTPS 端口，0 表示未启用
+/// @returns {(String, String, String, String)} 屏幕 HTTPS、屏幕 HTTP、键盘 HTTPS、键盘 HTTP
+pub fn build_access_urls(
+    ip: &str,
+    http_port: u16,
+    https_port: u16,
+) -> (String, String, String, String) {
+    if http_port == 0 && https_port == 0 {
+        return (String::new(), String::new(), String::new(), String::new());
+    }
+    let http_base = format!("http://{}:{}", ip, http_port);
+    let https_base = if https_port != 0 {
+        format!("https://{}:{}", ip, https_port)
+    } else {
+        http_base.clone()
+    };
+    (
+        format!("{}/screen_stream", https_base),
+        format!("{}/screen_stream", http_base),
+        format!("{}/keyboard", https_base),
+        format!("{}/keyboard", http_base),
+    )
+}
+
 /// 读取已保存的端口配置，非法或缺失时使用默认值
 /// @returns {(u16, u16)} HTTP 与 HTTPS 端口
 pub fn load_port_config() -> (u16, u16) {
@@ -992,29 +1023,36 @@ fn reissue_server_cert(
     Ok((server_cert.der().to_vec(), server_key.serialize_der()))
 }
 
-/// 启动 HTTPS 服务（本地 CA 签发证书，仅用于局域网 WebCodecs 安全上下文）
-/// @param {std::net::TcpListener} listener 已绑定的监听器
-/// @param {u16} port 监听端口
-/// @returns {Result<(), String>} 启动结果
-fn start_https_server(
-    listener: std::net::TcpListener,
-    port: u16,
-) -> Result<(), String> {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-    use tokio_rustls::TlsAcceptor;
-
+/// 构造服务器证书覆盖的 SAN 列表
+/// @param {&str} advertised_ip 界面展示使用的局域网 IP
+/// @returns {Vec<String>} SAN 列表
+fn certificate_names(advertised_ip: &str) -> Vec<String> {
     let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-    let advertised_ip = crate::command_sys::get_local_ip();
-    if advertised_ip != "127.0.0.1" && !names.contains(&advertised_ip) {
-        names.push(advertised_ip);
+    if !advertised_ip.is_empty()
+        && advertised_ip != "127.0.0.1"
+        && !names.iter().any(|name| name == advertised_ip)
+    {
+        names.push(advertised_ip.to_string());
     }
     if let Some(ip) = crate::utils::local_ip() {
         if ip != "127.0.0.1" && !names.contains(&ip) {
             names.push(ip);
         }
     }
-    let (ca_der, cert_der, key_bytes) = load_or_create_certificates(&names)?;
-    let _ = CA_CERT_DER.set(ca_der);
+    names
+}
+
+/// 根据服务器证书与私钥构建 TLS 接受器
+/// @param {Vec<u8>} cert_der 服务器证书 DER
+/// @param {Vec<u8>} key_bytes 服务器私钥 DER
+/// @returns {Result<tokio_rustls::TlsAcceptor, String>} TLS 接受器
+fn build_tls_acceptor(
+    cert_der: Vec<u8>,
+    key_bytes: Vec<u8>,
+) -> Result<tokio_rustls::TlsAcceptor, String> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::TlsAcceptor;
+
     let cert_der = CertificateDer::from(cert_der);
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes));
     // 使用 ring 加密提供者，避免依赖进程级默认 provider
@@ -1027,7 +1065,51 @@ fn start_https_server(
         .with_single_cert(vec![cert_der], key_der)
         .map_err(|e| format!("初始化 TLS 配置失败: {}", e))?;
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    Ok(TlsAcceptor::from(Arc::new(tls_config)))
+}
+
+/// 刷新 HTTPS 服务器证书，SAN 变化时复用原 CA 重签并热替换 TLS 接受器
+/// @param {&str} advertised_ip 当前界面展示的局域网 IP
+/// @returns {Result<bool, String>} 是否重新签发了证书
+pub fn refresh_https_certificate(advertised_ip: &str) -> Result<bool, String> {
+    let Some(slot) = HTTPS_ACCEPTOR.get() else {
+        return Ok(false);
+    };
+    let names = certificate_names(advertised_ip);
+    {
+        let current = CERT_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == names {
+            return Ok(false);
+        }
+    }
+    let (ca_der, cert_der, key_bytes) = load_or_create_certificates(&names)?;
+    let _ = CA_CERT_DER.set(ca_der);
+    let acceptor = build_tls_acceptor(cert_der, key_bytes)?;
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(acceptor);
+    *CERT_NAMES.lock().unwrap_or_else(|e| e.into_inner()) = names;
+    crate::logging::info(&format!(
+        "已按当前 IP 更新 HTTPS 证书: {}",
+        advertised_ip
+    ));
+    Ok(true)
+}
+
+/// 启动 HTTPS 服务（本地 CA 签发证书，仅用于局域网 WebCodecs 安全上下文）
+/// @param {std::net::TcpListener} listener 已绑定的监听器
+/// @param {u16} port 监听端口
+/// @returns {Result<(), String>} 启动结果
+fn start_https_server(
+    listener: std::net::TcpListener,
+    port: u16,
+) -> Result<(), String> {
+    let advertised_ip = crate::command_sys::get_local_ip();
+    let names = certificate_names(&advertised_ip);
+    let (ca_der, cert_der, key_bytes) = load_or_create_certificates(&names)?;
+    let _ = CA_CERT_DER.set(ca_der);
+    let acceptor = build_tls_acceptor(cert_der, key_bytes)?;
+    *CERT_NAMES.lock().unwrap_or_else(|e| e.into_inner()) = names;
+    let slot = HTTPS_ACCEPTOR.get_or_init(|| RwLock::new(None));
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(acceptor);
 
     let listener = tokio::net::TcpListener::from_std(listener)
         .map_err(|e| format!("转换 HTTPS 监听器失败: {}", e))?;
@@ -1043,7 +1125,13 @@ fn start_https_server(
                 }
             };
             let _ = stream.set_nodelay(true);
-            let acceptor = acceptor.clone();
+            let acceptor = HTTPS_ACCEPTOR.get().and_then(|slot| {
+                let guard = slot.read().unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            });
+            let Some(acceptor) = acceptor else {
+                continue;
+            };
             tokio::spawn(async move {
                 let tls_stream = match acceptor.accept(stream).await {
                     Ok(value) => value,
@@ -2495,6 +2583,24 @@ mod tests {
 
     /// 访问会话相关测试串行执行，避免清空会话互相影响
     static ACCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 访问地址按最新 IP 与端口重建，HTTPS 未启用时回退 HTTP
+    #[test]
+    fn access_urls_follow_current_ip_and_ports() {
+        let (screen_https, screen_http, keyboard_https, keyboard_http) =
+            build_access_urls("192.168.1.20", 8765, 8766);
+        assert_eq!(screen_https, "https://192.168.1.20:8766/screen_stream");
+        assert_eq!(screen_http, "http://192.168.1.20:8765/screen_stream");
+        assert_eq!(keyboard_https, "https://192.168.1.20:8766/keyboard");
+        assert_eq!(keyboard_http, "http://192.168.1.20:8765/keyboard");
+        let (screen_https, screen_http, _, _) = build_access_urls("10.0.0.8", 8765, 0);
+        assert_eq!(screen_https, "http://10.0.0.8:8765/screen_stream");
+        assert_eq!(screen_http, "http://10.0.0.8:8765/screen_stream");
+        assert_eq!(
+            build_access_urls("127.0.0.1", 0, 0),
+            (String::new(), String::new(), String::new(), String::new())
+        );
+    }
 
     /// 验证本地 CA 与服务器证书生成、重签与签名链路
     #[test]
