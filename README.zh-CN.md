@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://keyboard.hugstars.top">官网 &amp; 在线界面模拟</a> ·
+  <a href="https://keyboard.hugstars.top/">官网 &amp; 在线界面模拟</a> ·
   <a href="https://github.com/HugStars/Web_Keyboard/releases/latest">下载</a> ·
   <a href="./VERSION.md">版本记录</a> ·
   <a href="./README.md">English</a>
@@ -28,12 +28,12 @@
 
 ## 快速开始
 
-1. 从[官网](https://keyboard.hugstars.top)或 [GitHub Releases](https://github.com/HugStars/Web_Keyboard/releases) 下载并运行（Windows 10/11）。Release 提供两个文件：`Web_Keyboard-uncompressed.exe`（4.4 MB，推荐，杀毒软件误报更少）和 `Web_Keyboard.exe`（约 1.5 MB，UPX 压缩）。
+1. 从[官网](https://keyboard.hugstars.top/)或 [GitHub Releases](https://github.com/HugStars/Web_Keyboard/releases) 下载并运行（Windows 10/11）。Release 提供两个文件：`Web_Keyboard-uncompressed.exe`（4.4 MB，推荐，杀毒软件误报更少）和 `Web_Keyboard.exe`（约 1.5 MB，UPX 压缩）。
 2. 如提示，请允许添加入站防火墙规则 `Web_Keyboard`（仅本地子网）。
 3. 手机或另一台电脑连接同一局域网，扫描主界面二维码或打开所示地址。
 4. 默认端口：HTTP `8765`、HTTPS `8766`，被占用时自动顺延并显示在状态栏。推荐使用 HTTPS。
 
-完整说明、界面模拟与常见问题见[官网](https://keyboard.hugstars.top)。
+完整说明、界面模拟与常见问题见[官网](https://keyboard.hugstars.top/guide)。
 
 ## 注意事项
 

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://keyboard.hugstars.top">Website &amp; live UI demo</a> ·
+  <a href="https://keyboard.hugstars.top/en">Website &amp; live UI demo</a> ·
   <a href="https://github.com/HugStars/Web_Keyboard/releases/latest">Download</a> ·
   <a href="./VERSION.md">Changelog</a> ·
   <a href="./README.zh-CN.md">简体中文</a>
@@ -28,12 +28,12 @@
 
 ## Quick start
 
-1. Download from the [website](https://keyboard.hugstars.top) or [Releases](https://github.com/HugStars/Web_Keyboard/releases) and run it (Windows 10/11). Releases include `Web_Keyboard-uncompressed.exe` (4.4 MB, recommended — fewer antivirus false positives) and `Web_Keyboard.exe` (~1.5 MB, UPX-compressed).
+1. Download from the [website](https://keyboard.hugstars.top/en) or [Releases](https://github.com/HugStars/Web_Keyboard/releases) and run it (Windows 10/11). Releases include `Web_Keyboard-uncompressed.exe` (4.4 MB, recommended — fewer antivirus false positives) and `Web_Keyboard.exe` (~1.5 MB, UPX-compressed).
 2. Allow the firewall rule `Web_Keyboard` (local subnet only) if prompted.
 3. On the same LAN, scan the QR code or open the address shown in the window.
 4. Ports: HTTP `8765`, HTTPS `8766`; auto-increments if busy and shown in the status bar. HTTPS is recommended.
 
-Full guide, UI demo and FAQ: [keyboard.hugstars.top](https://keyboard.hugstars.top).
+Full guide, UI demo and FAQ: [keyboard.hugstars.top/en/guide](https://keyboard.hugstars.top/en/guide).
 
 ## Notes
 
