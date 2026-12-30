@@ -6,7 +6,7 @@
 
 <p align="center">
   Control your Windows PC's screen, mouse and keyboard from any browser on your LAN.<br/>
-  Single ~1.5 MB exe · no install · no client app · no cloud.
+  Single exe (4.4 MB, or 1.5 MB UPX) · no install · no client app · no cloud.
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 ## Features
 
-- **One tiny exe** — native Rust Win32 + GDI+, no WebView2, ~1.5 MB single file.
+- **Single exe** — native Rust Win32 + GDI+, no WebView2; 4.4 MB uncompressed or ~1.5 MB UPX-compressed.
 - **Nothing to install on the phone** — scan the QR code and control the PC from the browser.
 - **Smooth streaming** — WebCodecs H.264 hardware codec over HTTPS with automatic MJPEG fallback; quality and 60 fps presets switch live.
 - **Full control** — trackpad or direct touch, multi-monitor, fullscreen, floating resizable keyboard, read-only mode.
@@ -28,7 +28,7 @@
 
 ## Quick start
 
-1. Download `Web_Keyboard.exe` from the [website](https://keyboard.hugstars.top) or [Releases](https://github.com/HugStars/Web_Keyboard/releases) and run it (Windows 10/11).
+1. Download from the [website](https://keyboard.hugstars.top) or [Releases](https://github.com/HugStars/Web_Keyboard/releases) and run it (Windows 10/11). Releases include `Web_Keyboard-uncompressed.exe` (4.4 MB, recommended — fewer antivirus false positives) and `Web_Keyboard.exe` (~1.5 MB, UPX-compressed).
 2. Allow the firewall rule `Web_Keyboard` (local subnet only) if prompted.
 3. On the same LAN, scan the QR code or open the address shown in the window.
 4. Ports: HTTP `8765`, HTTPS `8766`; auto-increments if busy and shown in the status bar. HTTPS is recommended.
@@ -40,6 +40,7 @@ Full guide, UI demo and FAQ: [keyboard.hugstars.top](https://keyboard.hugstars.t
 - LAN use only — do not expose the port to the public internet. HTTP is plaintext and uses MJPEG; prefer HTTPS.
 - Logs: `%LOCALAPPDATA%\KeyBoard\logs\` · certificates: `%LOCALAPPDATA%\KeyBoard\https\`.
 - Controlling elevated windows requires running as administrator (Windows UIPI). Do not tick "Run as administrator" in Compatibility properties — it breaks autostart.
+- If the UPX build triggers an antivirus false positive, use the uncompressed build instead.
 
 ## Build
 
@@ -49,7 +50,8 @@ Requires Node.js + pnpm, Rust toolchain, Windows 10/11.
 | --- | --- |
 | `pnpm dev` | Build the web UI and run the desktop app |
 | `pnpm test` | Build the frontend, then run `cargo test` |
-| `pnpm build` | Build the release exe and compress it with UPX |
+| `pnpm build` | Build the release exe (uncompressed) |
+| `pnpm build:upx` | Build and compress the exe with UPX |
 | `pnpm web:build` | Build the frontend only |
 | `pnpm web:dev` | Vite dev server on port `5180`, proxied to `127.0.0.1:8765` |
 

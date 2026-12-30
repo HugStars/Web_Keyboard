@@ -7,7 +7,8 @@
     "author": "HugStars",
     "scripts": {
         "dev": "pnpm web:build && cargo run --manifest-path src-tauri/Cargo.toml",
-        "build": "pnpm web:build && cargo build --release --manifest-path src-tauri/Cargo.toml && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compress-upx.ps1",
+        "build": "pnpm web:build && cargo build --release --manifest-path src-tauri/Cargo.toml",
+        "build:upx": "pnpm build && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/compress-upx.ps1",
         "test": "pnpm web:build && cargo test --manifest-path src-tauri/Cargo.toml",
         "web:build": "vite build",
         "web:dev": "vite"
